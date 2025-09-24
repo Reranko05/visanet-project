@@ -1,0 +1,418 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Mini VisaNet — Demo</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    :root { --card-bg: #fff; --muted: #666; --accent: #0b74de; }
+    body { font-family: system-ui, -apple-system, Roboto, "Segoe UI", Arial; padding: 1rem; max-width: 1100px; margin: auto; color:#111; background:#f7f7f8; }
+    h1 { font-size: 28px; margin-bottom: 0.5rem; }
+    .card { background: var(--card-bg); border-radius: 8px; padding: 1rem; box-shadow: 0 2px 6px rgba(0,0,0,0.04); margin-bottom: 1rem; border:1px solid #e6e6e6; }
+    .grid { display:grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+    @media (max-width:900px){ .grid{grid-template-columns:1fr} }
+    label { display:block; margin-top:.5rem; color:var(--muted); font-size:14px; }
+    input, button, select { padding: .5rem; margin-top:.25rem; width:100%; box-sizing:border-box; border-radius:4px; border:1px solid #cfcfcf; font-size:14px; }
+    button { background:#eee; cursor:pointer; }
+    .btn-primary { background: var(--accent); color:white; border: none; }
+    .muted { color:var(--muted); font-size:14px; }
+    table{ width:100%; border-collapse: collapse; margin-top: .5rem; }
+    th, td{ border-bottom:1px solid #eee; padding:.5rem; text-align:left; font-size:13px; }
+    .small { font-size:12px; color:var(--muted); }
+    pre { background:#111; color:#fff; padding:.75rem; border-radius:6px; overflow:auto; }
+    .row { display:flex; gap:.5rem; align-items:center; }
+  </style>
+</head>
+<body>
+  <h1>Mini VisaNet — Demo</h1>
+
+  <div class="card" id="auth">
+    <h2>Register / Login</h2>
+    <div class="grid">
+      <div>
+        <h3>Register</h3>
+        <label>Email
+          <input id="reg_email" type="email" placeholder="alice@example.com" value="">
+        </label>
+        <label>Password
+          <input id="reg_password" type="password" placeholder="Password123!">
+        </label>
+        <button id="btn_register" class="btn-primary">Register</button>
+        <div id="register_status" class="muted">Status: idle</div>
+      </div>
+
+      <div>
+        <h3>Login</h3>
+        <label>Email
+          <input id="login_email" type="email" placeholder="alice@example.com" value="">
+        </label>
+        <label>Password
+          <input id="login_password" type="password" placeholder="Password123!">
+        </label>
+        <div class="row" style="margin-top:.5rem;">
+          <button id="btn_login" class="btn-primary" style="flex:1">Login</button>
+          <button id="btn_logout" style="flex:1">Logout</button>
+        </div>
+        <div id="login_status" class="muted">Status: not logged in</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Wallet</h2>
+    <div id="wallet_info" class="muted">Not logged in</div>
+
+    <h3>Top-up</h3>
+    <label>Amount (INR)
+      <input id="topup_amount" placeholder="1000.00" value="">
+    </label>
+    <div class="row" style="margin-top:.5rem;">
+      <button id="btn_topup" class="btn-primary" style="flex:1">Top-up</button>
+      <input id="topup_key" placeholder="Idempotency-Key (optional)" style="flex:1" />
+    </div>
+    <div id="topup_status" class="small muted"></div>
+
+    <h3 style="margin-top:1rem">Transfer</h3>
+    <label>To (email)
+      <input id="transfer_email" placeholder="bob@example.com">
+    </label>
+    <label>Amount (INR)
+      <input id="transfer_amount" placeholder="500.00">
+    </label>
+    <label>Description
+      <input id="transfer_desc" placeholder="For dinner">
+    </label>
+    <div class="row" style="margin-top:.5rem;">
+      <button id="btn_transfer" class="btn-primary" style="flex:1">Transfer</button>
+      <input id="transfer_key" placeholder="Idempotency-Key (optional)" style="flex:1" />
+    </div>
+    <div id="transfer_status" class="small muted"></div>
+  </div>
+
+  <div class="card">
+    <h2>Transactions</h2>
+    <table id="tx_table">
+      <thead><tr><th>id</th><th>type</th><th>amount</th><th>desc</th><th>flagged</th><th>when</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div style="margin-top:.5rem;">
+      <button id="btn_refresh_tx">Refresh</button>
+    </div>
+    <div id="tx_status" class="small muted"></div>
+  </div>
+
+  <div class="card" id="admin_panel" style="display:none;">
+    <h2>Admin Dashboard</h2>
+    <div id="admin_flags" class="small muted">No flags yet</div>
+  </div>
+
+<script>
+/*
+  Frontend script for Mini VisaNet demo.
+  - Uses API at http://127.0.0.1:8000
+  - Stores tokens in memory (tokens variable). For demo only.
+*/
+
+const API_BASE = location.origin.startsWith('http://') ? location.origin : 'http://127.0.0.1:8000';
+// You may set explicit API_BASE if serving frontend from a different origin:
+// const API_BASE = 'http://127.0.0.1:8000';
+
+let tokens = { access: null, refresh: null };
+
+/* Helper: generic fetch wrapper that auto-refreshes access token if refresh token exists.
+   Note: refresh logic is naive (serial). For demo only.
+*/
+async function apiFetch(path, opts = {}) {
+  opts.headers = opts.headers || {};
+  if (!opts.headers['Content-Type'] && !(opts.body instanceof FormData)) {
+    // default to JSON unless using FormData
+    opts.headers['Content-Type'] = 'application/json';
+  }
+  if (tokens.access) opts.headers['Authorization'] = 'Bearer ' + tokens.access;
+
+  let res = await fetch(API_BASE + path, opts);
+  // If access token expired and refresh exists, try refresh once
+  if (res.status === 401 && tokens.refresh) {
+    try {
+      const r = await fetch(API_BASE + '/token/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: tokens.refresh })
+      });
+      if (r.ok) {
+        const j = await r.json();
+        tokens.access = j.access_token;
+        tokens.refresh = j.refresh_token;
+        // retry original request
+        if (tokens.access) opts.headers['Authorization'] = 'Bearer ' + tokens.access;
+        res = await fetch(API_BASE + path, opts);
+      }
+    } catch (e) {
+      console.error('refresh failed', e);
+    }
+  }
+  return res;
+}
+
+/* UI helpers */
+function showStatus(elId, text) {
+  const el = document.getElementById(elId);
+  if (el) el.innerText = text;
+}
+function parseJSONSafe(text) {
+  try { return JSON.parse(text); } catch { return text; }
+}
+function genIdempotencyKey(prefix='ik') {
+  return prefix + '-' + Math.random().toString(36).slice(2,10);
+}
+
+/* Register */
+document.getElementById('btn_register').onclick = async () => {
+  const email = document.getElementById('reg_email').value.trim();
+  const password = document.getElementById('reg_password').value;
+  const out = 'register_status';
+  showStatus(out, 'Registering...');
+  try {
+    const res = await fetch(API_BASE + '/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
+    const txt = await res.text();
+    const body = parseJSONSafe(txt);
+    if (!res.ok) {
+      console.error('Register error', res.status, body);
+      showStatus(out, 'Error: ' + (body?.detail ?? JSON.stringify(body)));
+      return;
+    }
+    showStatus(out, 'Registered. You may now login.');
+    // auto-fill login inputs for convenience
+    document.getElementById('login_email').value = email;
+  } catch (err) {
+    console.error(err);
+    showStatus(out, 'Network error: ' + (err.message || err));
+  }
+};
+
+/* Login */
+document.getElementById('btn_login').onclick = async () => {
+  const email = document.getElementById('login_email').value.trim();
+  const password = document.getElementById('login_password').value;
+  const out = 'login_status';
+  showStatus(out, 'Logging in...');
+  try {
+    const res = await fetch(API_BASE + '/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
+    });
+    const txt = await res.text();
+    const body = parseJSONSafe(txt);
+    if (!res.ok) {
+      console.error('Login failed', res.status, body);
+      showStatus(out, 'Error: ' + (body?.detail ?? JSON.stringify(body)));
+      return;
+    }
+    tokens.access = body.access_token;
+    tokens.refresh = body.refresh_token;
+    showStatus(out, 'Logged in');
+    await refreshWallet();
+    await loadTransactions();
+    await maybeLoadAdminFlags();
+  } catch (err) {
+    console.error('Login network error', err);
+    showStatus(out, 'Network error: ' + (err.message || err));
+  }
+};
+
+/* Logout - revoke refresh token server-side if possible */
+document.getElementById('btn_logout').onclick = async () => {
+  if (!tokens.refresh) {
+    tokens = { access: null, refresh: null };
+    showStatus('login_status', 'Logged out');
+    showStatus('wallet_info', 'Not logged in');
+    document.getElementById('tx_table').querySelector('tbody').innerHTML = '';
+    document.getElementById('admin_panel').style.display = 'none';
+    return;
+  }
+  try {
+    const res = await fetch(API_BASE + '/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: tokens.refresh })
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      console.warn('logout response', res.status, txt);
+    }
+  } catch (e) {
+    console.warn('logout error', e);
+  } finally {
+    tokens = { access: null, refresh: null };
+    showStatus('login_status', 'Logged out');
+    showStatus('wallet_info', 'Not logged in');
+    document.getElementById('tx_table').querySelector('tbody').innerHTML = '';
+    document.getElementById('admin_panel').style.display = 'none';
+  }
+};
+
+/* Refresh wallet info (me) */
+async function refreshWallet() {
+  if (!tokens.access) {
+    showStatus('wallet_info', 'Not logged in');
+    return;
+  }
+  try {
+    const res = await apiFetch('/me', { method: 'GET' });
+    const txt = await res.text();
+    const body = parseJSONSafe(txt);
+    if (!res.ok) {
+      console.error('/me failed', res.status, body);
+      showStatus('wallet_info', 'Error: ' + (body?.detail ?? JSON.stringify(body)));
+      return;
+    }
+    const user = body.user;
+    const wallet = body.wallet;
+    showStatus('wallet_info', `Email: ${user.email} — Balance: ${wallet.balance} ${wallet.currency}`);
+    showStatus('login_status', `Logged in as ${user.email} ${user.is_admin ? '(admin)' : ''}`);
+    // show admin panel if admin
+    if (user.is_admin) {
+      document.getElementById('admin_panel').style.display = 'block';
+    } else {
+      document.getElementById('admin_panel').style.display = 'none';
+    }
+  } catch (err) {
+    console.error('/me error', err);
+    showStatus('wallet_info', 'Network error: ' + (err.message || err));
+  }
+}
+
+/* Top-up */
+document.getElementById('btn_topup').onclick = async () => {
+  const amt = document.getElementById('topup_amount').value;
+  const key = document.getElementById('topup_key').value || genIdempotencyKey('topup');
+  showStatus('topup_status', 'Processing...');
+  try {
+    const res = await apiFetch('/topup', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body: JSON.stringify({ amount: amt })
+    });
+    const txt = await res.text();
+    const body = parseJSONSafe(txt);
+    if (!res.ok) {
+      console.error('topup error', res.status, body);
+      showStatus('topup_status', 'Error: ' + (body?.detail ?? JSON.stringify(body)));
+      return;
+    }
+    showStatus('topup_status', `Top-up OK. Tx id ${body.id}`);
+    await refreshWallet();
+    await loadTransactions();
+  } catch (err) {
+    console.error('topup network error', err);
+    showStatus('topup_status', 'Network error: ' + (err.message || err));
+  }
+};
+
+/* Transfer */
+document.getElementById('btn_transfer').onclick = async () => {
+  const to_email = document.getElementById('transfer_email').value.trim();
+  const amount = document.getElementById('transfer_amount').value;
+  const description = document.getElementById('transfer_desc').value;
+  const key = document.getElementById('transfer_key').value || genIdempotencyKey('transfer');
+  showStatus('transfer_status', 'Processing...');
+  try {
+    const res = await apiFetch('/transfer', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body: JSON.stringify({ to_email, amount, description })
+    });
+    const txt = await res.text();
+    const body = parseJSONSafe(txt);
+    if (!res.ok) {
+      console.error('transfer error', res.status, body);
+      showStatus('transfer_status', 'Error: ' + (body?.detail ?? JSON.stringify(body)));
+      return;
+    }
+    showStatus('transfer_status', `Transfer OK. Tx id ${body.id}`);
+    await refreshWallet();
+    await loadTransactions();
+    await maybeLoadAdminFlags();
+  } catch (err) {
+    console.error('transfer network error', err);
+    showStatus('transfer_status', 'Network error: ' + (err.message || err));
+  }
+};
+
+/* Transactions list */
+async function loadTransactions() {
+  showStatus('tx_status', 'Loading...');
+  const tbody = document.querySelector('#tx_table tbody');
+  tbody.innerHTML = '';
+  if (!tokens.access) {
+    showStatus('tx_status', 'Not logged in');
+    return;
+  }
+  try {
+    const res = await apiFetch('/transactions', { method: 'GET' });
+    const txt = await res.text();
+    const body = parseJSONSafe(txt);
+    if (!res.ok) {
+      console.error('/transactions error', res.status, body);
+      showStatus('tx_status', 'Error: ' + (body?.detail ?? JSON.stringify(body)));
+      return;
+    }
+    if (!Array.isArray(body)) {
+      showStatus('tx_status', 'No transactions');
+      return;
+    }
+    for (const t of body) {
+      const tr = document.createElement('tr');
+      const when = new Date(t.timestamp).toLocaleString();
+      tr.innerHTML = `<td>${t.id}</td><td>${t.tx_type}</td><td>${t.amount}</td><td>${t.description ?? ''}</td><td>${t.flagged}</td><td>${when}</td>`;
+      tbody.appendChild(tr);
+    }
+    showStatus('tx_status', `Loaded ${body.length} transactions`);
+  } catch (err) {
+    console.error('/transactions network error', err);
+    showStatus('tx_status', 'Network error: ' + (err.message || err));
+  }
+}
+
+document.getElementById('btn_refresh_tx').onclick = loadTransactions;
+
+/* Admin flags */
+async function maybeLoadAdminFlags() {
+  if (!tokens.access) return;
+  try {
+    const res = await apiFetch('/admin/flags', { method: 'GET' });
+    if (!res.ok) {
+      // likely not admin
+      document.getElementById('admin_panel').style.display = 'none';
+      return;
+    }
+    const body = await res.json();
+    document.getElementById('admin_panel').style.display = 'block';
+    document.getElementById('admin_flags').innerText = JSON.stringify(body.flags || [], null, 2);
+  } catch (err) {
+    console.warn('admin flags error', err);
+    document.getElementById('admin_panel').style.display = 'none';
+  }
+}
+
+/* On load: try to refresh UI if tokens present (keeps things simple, tokens in memory only) */
+window.addEventListener('load', async () => {
+  // If you want to persist tokens across reloads for testing, uncomment:
+  // tokens.access = localStorage.getItem('access'); tokens.refresh = localStorage.getItem('refresh');
+  if (tokens.access) {
+    await refreshWallet();
+    await loadTransactions();
+    await maybeLoadAdminFlags();
+  } else {
+    showStatus('login_status', 'Not logged in');
+    showStatus('wallet_info', 'Not logged in');
+  }
+});
+</script>
+</body>
+</html>
